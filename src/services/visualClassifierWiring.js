@@ -67,6 +67,30 @@ import { flattenExtractionPages } from './sectionGrouper.js';
  *       consumes this directly so the caller doesn't have to re-fetch from
  *       the DB.
  */
+/**
+ * The file's stored classifier output, if `selectedPages` is exactly the page
+ * set that output selects — i.e. the pages came from the classifier, not a
+ * person. A manual selection that differs keeps winning.
+ */
+export function persistedClassifierSections(file, selectedPages, jobProcessingConfig, usePerSection) {
+    if (jobProcessingConfig?.useVisualClassifier !== true) return null;
+    if (!Array.isArray(selectedPages) || selectedPages.length === 0) return null;
+    let stored = file?.detected_sections;
+    if (typeof stored === 'string') {
+        try { stored = JSON.parse(stored); } catch { return null; }
+    }
+    const sections = Array.isArray(stored?.sections) ? stored.sections : [];
+    if (!sections.some((s) => Array.isArray(s.extraction_pages) && s.extraction_pages.length > 0)) return null;
+    const perSection = usePerSection !== undefined
+        ? usePerSection
+        : resolveExtractionFlags(jobProcessingConfig).usePerSection;
+    const classifierPages = flattenExtractionPages(sections, { includePendingReview: !perSection });
+    const a = [...new Set(selectedPages.map(Number))].sort((x, y) => x - y);
+    const b = [...new Set(classifierPages.map(Number))].sort((x, y) => x - y);
+    if (a.length !== b.length || a.some((p, i) => p !== b[i])) return null;
+    return stored;
+}
+
 export async function deriveSelectedPagesAndMeta({ file, jobProcessingConfig, s3Service, usePerSection }) {
     // (1) Manual selection wins. Tolerate string-encoded JSON because some
     // file rows pass through with selected_pages as a TEXT column value.
@@ -74,6 +98,27 @@ export async function deriveSelectedPagesAndMeta({ file, jobProcessingConfig, s3
     if (typeof manual === 'string') {
         try { manual = JSON.parse(manual); } catch { manual = null; }
     }
+    // (1a) A retry of a file the classifier already ran on. runFileExtraction
+    // persists the classifier's pages to selected_pages, so without this
+    // check the retry mistook them for a manual selection, skipped the
+    // classifier, got no sections and fell through to the v1 single-schema
+    // path with job.schema_data — for demo jobs an empty placeholder, which
+    // OpenAI strict mode rejects (2026-11-23, demo session 558dc746: 20
+    // retries, all 400). Reusing the stored sections keeps per-section
+    // routing and doesn't re-bill the classifier.
+    const persisted = persistedClassifierSections(file, manual, jobProcessingConfig, usePerSection);
+    if (persisted) {
+        console.log(
+            `📄 Reusing stored classifier sections for ${file.filename} ` +
+            `(${persisted.sections.length} section(s), pages ${manual.join(', ')})`
+        );
+        return {
+            selectedPages: manual,
+            detectedSections: persisted,
+            classifierMeta: { ran: false, reused: true, section_count: persisted.sections.length },
+        };
+    }
+
     if (Array.isArray(manual) && manual.length > 0) {
         console.log(`📄 Using manual selected_pages for ${file.filename}: ${manual.join(', ')}`);
         return { selectedPages: manual, classifierMeta: null, detectedSections: null };
@@ -104,6 +149,27 @@ export async function deriveSelectedPagesAndMeta({ file, jobProcessingConfig, s3
         return {
             selectedPages: null,
             classifierMeta: failureMeta,
+            detectedSections: null,
+            classifierFailed: true,
+        };
+    }
+
+    // Every page errored = the classifier never actually ran (bad API key,
+    // provider outage). Its output is all 'none', which would otherwise read
+    // as "no extractable content" and complete the file as empty — no retry,
+    // no failure alert (found 2026-12-07 replaying a demo upload with a dead
+    // OpenAI key). Report it as a classifier failure instead.
+    const classifiedPages = Array.isArray(classifierResult.detectedSections.pages)
+        ? classifierResult.detectedSections.pages
+        : [];
+    if (classifiedPages.length > 0 && classifiedPages.every((p) => p && p.error)) {
+        const error = String(classifiedPages[0].error).slice(0, 300);
+        console.error(
+            `❌ Visual classifier FAILED for ${file.filename} — all ${classifiedPages.length} page(s) errored: ${error}`
+        );
+        return {
+            selectedPages: null,
+            classifierMeta: { ran: false, reason: 'all_pages_errored', error },
             detectedSections: null,
             classifierFailed: true,
         };

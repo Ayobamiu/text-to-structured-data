@@ -25,6 +25,8 @@ import { SECTION_REEXTRACT_MODE, runSectionReextraction, finalizeSreexRunById } 
 import { parsePsvcMode, runPostProcessingFile } from './services/postProcessingJobService.ts';
 import { isDepthGeometryEnabled, recoverDepthGeometry } from './services/depthGeometryService.ts';
 import { refineExtractionData } from './services/depthRefinementService.ts';
+import { failureInfo, isRetryable, wrapFailure } from './utils/retryableError.ts';
+import { handleDemoFileFailure, handleDemoFileCompleted } from './services/demoSessionOutcome.ts';
 dotenv.config();
 
 
@@ -721,9 +723,16 @@ class FileProcessorWorker {
                 if (!perSection.anySuccess) {
                     // Every section failed or was skipped. Bubble up the
                     // first concrete error so the file shows a useful message.
-                    const firstError = perSection.sectionResults.find((r) => r.error)?.error
-                        || 'No section produced an extractable result';
-                    throw new Error(`Per-section extraction failed: ${firstError}`);
+                    const firstFailed = perSection.sectionResults.find((r) => r.error);
+                    const firstError = firstFailed?.error || 'No section produced an extractable result';
+                    // Not retryable only if NO failed section could succeed on a retry.
+                    const failed = perSection.sectionResults.filter((r) => r.status === 'failed');
+                    const anyRetryable = failed.length === 0 || failed.some((r) =>
+                        isRetryable({ status: r.status_code, retryable: r.retryable }));
+                    throw wrapFailure(`Per-section extraction failed: ${firstError}`, {
+                        status: firstFailed?.status_code,
+                        retryable: anyRetryable,
+                    });
                 }
 
                 // Write section_result_ids back to detected_sections so each
@@ -772,6 +781,7 @@ class FileProcessorWorker {
                 this.processedCount++;
                 await queueService.removeFileFromProcessing(file.id);
                 console.log(`🗑️ File ${file.id} processing completed`);
+                await handleDemoFileCompleted(file.id, { result: perSection.resultEnvelope });
                 return;
             }
 
@@ -896,7 +906,10 @@ class FileProcessorWorker {
 
                 this.processedCount++;
             } else {
-                throw new Error(`OpenAI processing failed: ${processingResult.error}`);
+                throw wrapFailure(`OpenAI processing failed: ${processingResult.error}`, {
+                    status: processingResult.status,
+                    retryable: processingResult.retryable,
+                });
             }
 
             await this.emitProcessingEvent(file.id, jobId, {
@@ -906,6 +919,7 @@ class FileProcessorWorker {
             // Remove from processing
             await queueService.removeFileFromProcessing(file.id);
             console.log(`🗑️ File ${file.id} processing completed`);
+            await handleDemoFileCompleted(file.id, { result: processingResult.data });
 
         } catch (error) {
             // No extractable content is a successful (empty) outcome, not a
@@ -941,67 +955,81 @@ class FileProcessorWorker {
                 } finally {
                     await queueService.removeFileFromProcessing(fileId);
                 }
+                await handleDemoFileCompleted(fileId, { result: null, skippedReason: 'no_extractable_pages' });
                 return;
             }
 
             console.error('❌ Error processing file:', error.message);
             this.errorCount++;
 
+            // A bad request (invalid schema, dead API key) fails identically
+            // on every attempt — stop now instead of spinning the visitor
+            // through minutes of doomed retries.
+            const info = failureInfo(error);
+            const retryable = isRetryable(info);
+            const willRetry = retryable && retries < MAX_RETRIES;
+
             await this.emitProcessingEvent(fileId, jobId, {
                 phase: 'failed', status: 'failed', level: 'error',
                 message: error.message,
-                data: { will_retry: retries < MAX_RETRIES },
+                data: {
+                    will_retry: willRetry,
+                    attempt: retries + 1,
+                    ...(retryable ? {} : { retryable: false }),
+                    ...(info.status !== undefined ? { status_code: info.status } : {}),
+                },
             });
 
-            // Handle retries
-            if (retries < MAX_RETRIES) {
-                console.log(`🔄 Retrying file ${fileId}. Attempt ${retries + 1} of ${MAX_RETRIES}`);
-                const retrySuccess = await queueService.retryFile(fileId, jobId, 0, mode);
-
+            if (willRetry) {
+                console.log(`🔄 Retrying file ${fileId}. Attempt ${retries + 2} of ${MAX_RETRIES + 1}`);
+                const retrySuccess = await queueService.retryFile(fileId, jobId, 0, mode, retries);
                 if (retrySuccess) {
-                    // Update status to reflect retry
                     await updateFileExtractionStatus(fileId, 'pending', null, null, null, null, error.message);
-
-                    // Emit WebSocket event for retry
                     this.emitFileStatusUpdate(
                         jobId,
                         fileId,
                         'pending',
                         'pending',
-                        `Retrying file processing (attempt ${retries + 1}/${MAX_RETRIES})`,
+                        `Retrying file processing (attempt ${retries + 2}/${MAX_RETRIES + 1})`,
                         error.message
                     );
-                } else {
-                    // Max retries reached
-                    await updateFileExtractionStatus(fileId, 'failed', null, null, null, null, error.message);
-                    await queueService.removeFileFromProcessing(fileId);
-
-                    // Emit WebSocket event for failure
-                    this.emitFileStatusUpdate(
-                        jobId,
-                        fileId,
-                        'failed',
-                        'failed',
-                        `File processing failed after ${MAX_RETRIES} attempts`,
-                        error.message
-                    );
+                    return;
                 }
+            }
+
+            if (!retryable) {
+                console.error(`❌ Non-retryable failure for file ${fileId}${info.status ? ` (HTTP ${info.status})` : ''} — not retrying.`);
             } else {
                 console.error(`❌ Max retries reached for file ${fileId}. Marking as failed.`);
-                await updateFileExtractionStatus(fileId, 'failed', null, null, null, null, error.message);
-                await queueService.removeFileFromProcessing(fileId);
-
-                // Emit WebSocket event for failure
-                this.emitFileStatusUpdate(
-                    jobId,
-                    fileId,
-                    'failed',
-                    'failed',
-                    `File processing failed after ${MAX_RETRIES} attempts`,
-                    error.message
-                );
             }
+            await this.failFileTerminally(jobId, fileId, error.message, {
+                attempts: retries + 1,
+                retryable,
+                statusCode: info.status,
+            });
         }
+    }
+
+    /**
+     * A file is done trying: mark it failed, drop its queue rows, tell the
+     * UI, and — for a demo upload — fail the session and alert the operator.
+     */
+    async failFileTerminally(jobId, fileId, message, { attempts, retryable, statusCode } = {}) {
+        await updateFileExtractionStatus(fileId, 'failed', null, null, null, null, message);
+        await queueService.removeFileFromProcessing(fileId);
+
+        this.emitFileStatusUpdate(
+            jobId,
+            fileId,
+            'failed',
+            'failed',
+            retryable === false
+                ? `File processing failed (not retryable)`
+                : `File processing failed after ${attempts} attempt${attempts === 1 ? '' : 's'}`,
+            message
+        );
+
+        await handleDemoFileFailure(fileId, { reason: message, attempts, retryable, statusCode });
     }
 
     /**

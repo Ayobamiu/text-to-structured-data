@@ -8,7 +8,7 @@ class QueueService {
     constructor() {
         this.queueKey = 'file_processing_queue';
         this.processingKey = 'file_processing_active';
-        this.maxRetries = 3;
+        this.maxRetries = parseInt(process.env.WORKER_MAX_RETRIES || '3', 10);
         this.retryDelay = 5000; // 5 seconds
         this.schemaLoaded = false;
         this.availableAtColumn = 'updated_at';
@@ -443,30 +443,39 @@ class QueueService {
         }
     }
 
-    // Retry failed file
-    async retryFile(fileId, jobId, priority = 0, mode = 'normal') {
+    /**
+     * Requeue a failed attempt with backoff. Returns false once the file is
+     * out of retries.
+     *
+     * `currentRetries` is the failed attempt's own count (queueItem.retries).
+     * This used to be re-read with `ORDER BY updated_at DESC LIMIT 1` over the
+     * file's 'processing' rows — but the claimed row was never removed on
+     * retry, and markFileAsProcessing stamps every such row with the same
+     * NOW(), so the read hit a tie and usually came back with a stale low
+     * count. The counter never climbed, backoff stayed at 5 s and the cap
+     * never fired: every failing file in the 90 days to 2026-12-07 overran
+     * it (worst: 95 attempts).
+     */
+    async retryFile(fileId, jobId, priority = 0, mode = 'normal', currentRetries = null) {
         try {
             await this.ensureSchemaInfo();
-            const client = await pool.connect();
-            let retries = 0;
-            try {
-                const retryResult = await client.query(
-                    `SELECT retries FROM file_processing_queue WHERE file_id = $1 AND status = 'processing' ORDER BY updated_at DESC LIMIT 1`,
-                    [fileId]
-                );
-                if (retryResult.rows.length > 0) {
-                    retries = retryResult.rows[0].retries || 0;
-                }
-            } finally {
-                client.release();
-            }
+            let retries = Number.isInteger(currentRetries) ? currentRetries : 0;
+            const { rows } = await pool.query(
+                `SELECT COALESCE(MAX(retries), 0) AS retries
+                 FROM file_processing_queue
+                 WHERE file_id = $1 AND status = 'processing'`,
+                [fileId]
+            );
+            retries = Math.max(retries, Number(rows[0]?.retries) || 0);
 
             if (retries >= this.maxRetries) {
                 console.log(`❌ File ${fileId} exceeded max retries (${this.maxRetries})`);
                 return false;
             }
 
-            // Add back to queue with delay
+            // Insert the next attempt before dropping the failed one, so a
+            // crash in between leaves a stale lease (recovered) rather than
+            // no queue row at all.
             const delay = this.retryDelay * Math.pow(2, retries); // Exponential backoff
             await this.insertQueueItem({
                 fileId,
@@ -476,6 +485,7 @@ class QueueService {
                 retries: retries + 1,
                 delayMs: delay
             });
+            await this.removeFileFromProcessing(fileId);
 
             console.log(`🔄 File ${fileId} retried (attempt ${retries + 1}/${this.maxRetries})`);
             return true;
@@ -485,7 +495,6 @@ class QueueService {
         }
     }
 
-    // Get queue statistics
     async getQueueStats() {
         try {
             await this.ensureSchemaInfo();
