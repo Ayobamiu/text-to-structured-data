@@ -4,6 +4,7 @@
  */
 
 import OpenAI from 'openai';
+import { assertStrictSchema } from '../utils/openaiStrictSchema.ts';
 
 /** Shared alias — use on every response_format export and builder return. */
 export type OpenAIResponseFormat =
@@ -115,6 +116,9 @@ export function buildDocumentExtractionResponseFormat(
     schemaData: unknown
 ): OpenAIResponseFormat {
     const { schemaName, schema } = normalizeExtractionSchemaData(schemaData);
+    // OpenAI rejects a non-strict schema with a 400 on every attempt. Fail
+    // here instead, naming the offending paths, as a non-retryable error.
+    assertStrictSchema(schemaName, schema);
     return buildStrictJsonSchemaResponseFormat(schemaName, schema, true);
 }
 

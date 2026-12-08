@@ -64,7 +64,7 @@ const h = vi.hoisted(() => {
             };
         },
         // Same shape as queue.js: read the claimed row's retries, INSERT a new row.
-        retryFile: vi.fn(async (fileId: string, jobId: string, _priority: number, mode: string) => {
+        retryFile: vi.fn(async (fileId: string, jobId: string, _priority: number, mode: string, _retries?: number) => {
             const claimed = state.rows
                 .filter((r) => r.fileId === fileId && r.status === 'processing')
                 .sort((a, b) => b.claimedSeq - a.claimedSeq)[0];
@@ -221,7 +221,7 @@ describe('worker: queue item for a deleted file', () => {
 
 describe('worker: failure on a file that still exists', () => {
     it('keeps the normal retry path', () => {
-        expect(h.queue.retryFile).toHaveBeenCalledWith(LIVE, h.JOB, 0, 'normal');
+        expect(h.queue.retryFile).toHaveBeenCalledWith(LIVE, h.JOB, 0, 'normal', 0);
         expect(h.database.updateFileExtractionStatus).toHaveBeenCalledWith(
             LIVE, 'pending', null, null, null, null, 'job lookup failed (test stub)'
         );
@@ -236,7 +236,7 @@ describe('worker: failure on a file that still exists', () => {
         await settleAfterClaiming(FLAKY);
 
         expect(h.queue.removeFileFromQueue).not.toHaveBeenCalledWith(FLAKY);
-        expect(h.queue.retryFile).toHaveBeenCalledWith(FLAKY, h.JOB, 0, 'normal');
+        expect(h.queue.retryFile).toHaveBeenCalledWith(FLAKY, h.JOB, 0, 'normal', 0);
         expect(h.state.rows.filter((r) => r.fileId === FLAKY && r.status === 'queued')).toHaveLength(1);
     });
 });

@@ -13,6 +13,7 @@
  */
 
 import pool from '../database.js';
+import { assertStrictSchema } from '../utils/openaiStrictSchema.ts';
 
 const CACHE_TTL_MS = 30_000; // 30s — cheap and adequate; bust on writes anyway
 
@@ -331,6 +332,9 @@ export async function registerSchema({
     if (!jsonSchema || typeof jsonSchema !== 'object') {
         throw new Error('registerSchema requires a jsonSchema object');
     }
+    // Every extraction call sends this schema as an OpenAI strict
+    // json_schema; a schema that fails strict mode would 400 on every file.
+    assertStrictSchema(schemaName || `${documentTypeSlug}_extraction`, jsonSchema);
 
     const client = await pool.connect();
     try {

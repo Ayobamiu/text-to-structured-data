@@ -41,6 +41,15 @@ import { v4 as uuidv4 } from 'uuid';
 import { getActiveSchema as defaultGetActiveSchema } from './schemaRegistry.js';
 import { remapGeometryPages, filterGeometryPages } from './depthGeometryService.ts';
 import { refineExtractionData } from './depthRefinementService.ts';
+import { failureInfo } from '../utils/retryableError.ts';
+
+/** HTTP status / retryability of a failed call, named so they can't clobber the section's own `status`. */
+function sectionFailureFields(info) {
+    return {
+        ...(typeof info?.status === 'number' ? { status_code: info.status } : {}),
+        ...(typeof info?.retryable === 'boolean' ? { retryable: info.retryable } : {}),
+    };
+}
 
 const DEFAULT_MAX_CONCURRENCY = 6;
 
@@ -228,6 +237,9 @@ export async function extractAndProcessPerSection({
             extraction_pages: r.extraction_pages,
             status: r.status,
             error: r.error,
+            ...(r.status_code !== undefined ? { status_code: r.status_code } : {}),
+            ...(r.retryable !== undefined ? { retryable: r.retryable } : {}),
+            ...(r.claude_fallback ? { claude_fallback: r.claude_fallback } : {}),
             duration_ms: r.duration_ms,
             ai_metadata: r.ai_metadata,
             // Depth-refinement audit trail (what the refiner changed and why).
@@ -393,6 +405,7 @@ async function runSection({
             ...baseMeta,
             status: 'failed',
             error: err?.message || String(err),
+            ...sectionFailureFields(failureInfo(err)),
             duration_ms: Date.now() - startMs,
             ...(isLargeSection ? {
                 large_section: true,
@@ -401,6 +414,33 @@ async function runSection({
             } : {}),
         };
     }
+    // Claude was a preemptive choice for a large section, not a requirement.
+    // If it fails (dead key, outage, overload), give the section to the
+    // method the job asked for rather than failing the whole file on it.
+    // 2026-11-23: a revoked CLAUDE_API_KEY 401'd every section over 6 pages.
+    let claudeFallback = null;
+    if (routedToClaude && !aiResult?.success) {
+        claudeFallback = {
+            from: 'claude',
+            status: aiResult?.status ?? null,
+            error: String(aiResult?.error || 'no data').slice(0, 300),
+        };
+        console.error(
+            `❌ Section ${index} (${slug}): Claude failed (${claudeFallback.status ?? 'no status'}: ` +
+            `${claudeFallback.error}) — falling back to ${processingMethod}. ` +
+            (claudeFallback.status === 401 ? 'CLAUDE_API_KEY is invalid; rotate it.' : '')
+        );
+        effectiveMethod = processingMethod;
+        effectiveOptions = processingOptions;
+        try {
+            aiResult = await processingService.processText(
+                contentForAI, schemaInfo, effectiveMethod, effectiveOptions
+            );
+        } catch (err) {
+            aiResult = { success: false, error: err?.message || String(err), ...failureInfo(err) };
+        }
+    }
+
     const durationMs = Date.now() - startMs;
 
     if (!aiResult || !aiResult.success) {
@@ -408,6 +448,8 @@ async function runSection({
             ...baseMeta,
             status: 'failed',
             error: aiResult?.error || 'AI processing returned no data',
+            ...sectionFailureFields(aiResult),
+            ...(claudeFallback ? { claude_fallback: claudeFallback } : {}),
             duration_ms: durationMs,
             ...(isLargeSection ? {
                 large_section: true,
@@ -593,7 +635,8 @@ async function runSection({
             estimated_input_tokens: estimatedInputTokens,
             content_length: contentForAI.length,
         } : {}),
-        ...(routedToClaude ? { routed_to_claude: true } : {}),
+        ...(routedToClaude && !claudeFallback ? { routed_to_claude: true } : {}),
+        ...(claudeFallback ? { claude_fallback: claudeFallback } : {}),
         ...(responseTruncated ? { response_truncated: true } : {}),
     };
 }
