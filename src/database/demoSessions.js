@@ -194,6 +194,9 @@ export async function findRecentLeadEmailByIp(ipAddress, windowMs = 7 * 24 * 60 
 }
 
 /** Never throws: the funnel log must not break the demo. */
+/**
+ * @param {{ sessionId?: string | null, ipAddress?: string | null, event: string, detail?: Record<string, unknown> | null }} args
+ */
 export async function recordDemoEvent({ sessionId = null, ipAddress = null, event, detail = null }) {
     try {
         await ensureDemoSessionsTable();
@@ -253,6 +256,47 @@ export async function claimDemoNotify(id, column) {
          WHERE id = $1 AND ${column} IS NULL
          RETURNING *`,
         [id]
+    );
+    return rows[0] || null;
+}
+
+/**
+ * Move a session to 'failed' exactly once. Returns the row only if this
+ * caller made the transition, so the worker (on terminal failure) and the
+ * status poll can both call it and only one of them sends the alert.
+ */
+/** @param {{ id?: string | null, fileId?: string | null }} args */
+export async function markDemoSessionFailed({ id = null, fileId = null }) {
+    if (!id && !fileId) return null;
+    await ensureDemoSessionsTable();
+    const { rows } = await pool.query(
+        `UPDATE demo_sessions
+         SET status = 'failed', updated_at = NOW()
+         WHERE ${id ? 'id' : 'file_id'} = $1
+           AND status NOT IN ('failed', 'completed')
+         RETURNING *`,
+        [id || fileId]
+    );
+    return rows[0] || null;
+}
+
+/**
+ * Mark a session completed and claim its one-time completion alert. Returns
+ * the row only if this caller won the claim, so the worker (when the file
+ * finishes) and the status poll can both call it and only one sends the
+ * alert. A failed session can complete too: that is a successful re-run.
+ * @param {{ id?: string | null, fileId?: string | null }} args
+ */
+export async function markDemoSessionCompleted({ id = null, fileId = null }) {
+    if (!id && !fileId) return null;
+    await ensureDemoSessionsTable();
+    const { rows } = await pool.query(
+        `UPDATE demo_sessions
+         SET status = 'completed', notified_completed_at = NOW(), updated_at = NOW()
+         WHERE ${id ? 'id' : 'file_id'} = $1
+           AND notified_completed_at IS NULL
+         RETURNING *`,
+        [id || fileId]
     );
     return rows[0] || null;
 }

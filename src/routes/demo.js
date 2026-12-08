@@ -25,6 +25,8 @@ import {
     findRecentLeadEmailByIp,
     recordDemoEvent,
     updateDemoSession,
+    markDemoSessionFailed,
+    markDemoSessionCompleted,
     claimDemoNotify,
     generateDemoToken,
     hashDemoToken,
@@ -195,9 +197,11 @@ async function maybeNotifyProgress(session, file) {
     }
 
     if (status === 'completed' && !session.notified_completed_at) {
-        const claimed = await claimDemoNotify(session.id, 'notified_completed_at');
+        // Same atomic claim the worker uses when the file finishes, so the
+        // completion alert goes out exactly once whichever path gets here first.
+        const claimed = await markDemoSessionCompleted({ id: session.id });
         if (claimed) {
-            updated = await updateDemoSession(session.id, { status: 'completed' }) || claimed;
+            updated = claimed;
             void notifyDemoEvent(
                 `Extraction complete${session.lead_email ? ` · ${session.lead_email}` : ''}`,
                 formatDemoSessionEmail(updated, {
@@ -208,14 +212,19 @@ async function maybeNotifyProgress(session, file) {
             );
         }
     } else if (status === 'failed' && session.status !== 'failed') {
-        updated = await updateDemoSession(session.id, { status: 'failed' }) || updated;
-        void notifyDemoEvent(
-            `Extraction failed · ${session.filename || 'file'}`,
-            formatDemoSessionEmail(updated, {
-                status: 'failed',
-                note: file?.processing_error || file?.extraction_error || 'failed',
-            })
-        );
+        // Atomic: the worker marks sessions failed too (on terminal failure),
+        // and only whichever caller makes the transition sends the alert.
+        const transitioned = await markDemoSessionFailed({ id: session.id });
+        if (transitioned) {
+            updated = transitioned;
+            void notifyDemoEvent(
+                `Extraction failed · ${session.filename || 'file'}`,
+                formatDemoSessionEmail(transitioned, {
+                    status: 'failed',
+                    note: file?.processing_error || file?.extraction_error || 'failed',
+                })
+            );
+        }
     } else if (status === 'processing' && session.status === 'queued') {
         updated = await updateDemoSession(session.id, { status: 'processing' }) || updated;
     }

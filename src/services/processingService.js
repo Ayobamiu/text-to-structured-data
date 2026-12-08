@@ -18,6 +18,7 @@ import {
     buildDocumentExtractionResponseFormat,
     normalizeExtractionSchemaData,
 } from '../config/openaiPrompts.ts';
+import { failureInfo } from '../utils/retryableError.ts';
 
 class ProcessingService {
     constructor() {
@@ -59,7 +60,8 @@ class ProcessingService {
             return {
                 success: false,
                 error: error.message,
-                method: method
+                method: method,
+                ...failureInfo(error),
             };
         }
     }
@@ -211,6 +213,7 @@ class ProcessingService {
                 success: false,
                 error: error.message,
                 method: 'openai',
+                ...failureInfo(error),
                 ai_processing_time_seconds: processingTimeSeconds,
                 metadata: {
                     processing_time_seconds: processingTimeSeconds,
@@ -337,6 +340,7 @@ class ProcessingService {
                 success: false,
                 error: error.message,
                 method: 'claude',
+                ...failureInfo(error),
                 ai_processing_time_seconds: processingTimeSeconds,
                 metadata: {
                     processing_time_seconds: processingTimeSeconds,

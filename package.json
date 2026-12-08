@@ -60,7 +60,8 @@
     "lint": "echo 'Linting not configured yet'",
     "build": "echo 'No build step required for Node.js'",
     "docker:build": "docker build -t ai-extractor-backend .",
-    "docker:run": "docker run -p 3000:3000 ai-extractor-backend"
+    "docker:run": "docker run -p 3000:3000 ai-extractor-backend",
+    "check:schemas": "tsx scripts/checkStrictSchemas.ts"
   },
   "keywords": [
     "ai",
