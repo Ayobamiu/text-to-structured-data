@@ -9,6 +9,11 @@
  * successful re-run stayed 'failed'. The worker now calls these the moment a
  * file finishes either way. Both transitions are atomic, so the poll path and
  * the worker never double-send.
+ *
+ * The status poll calls these same functions (source 'poll'). It used to
+ * claim the transition itself and send its own alert without writing a
+ * demo_events row, so whenever the browser won the race the funnel log
+ * lost the outcome (2026-12-16, session 767ef372).
  */
 import { markDemoSessionFailed, markDemoSessionCompleted, recordDemoEvent } from '../database/demoSessions.js';
 import { notifyDemoEvent, formatDemoSessionEmail } from './demoNotify.js';
@@ -19,6 +24,8 @@ export interface DemoFailureDetail {
   attempts?: number;
   retryable?: boolean;
   statusCode?: number;
+  /** Which path saw the outcome first. Default 'worker'. */
+  source?: 'worker' | 'poll';
 }
 
 /** No-op for non-demo files. Never throws: alerting must not break the worker. */
@@ -32,7 +39,7 @@ export async function handleDemoFileFailure(fileId: string, detail: DemoFailureD
       ipAddress: session.ip_address,
       event: 'session_failed',
       detail: {
-        source: 'worker',
+        source: detail.source ?? 'worker',
         attempts: detail.attempts ?? null,
         retryable: detail.retryable ?? null,
         status_code: detail.statusCode ?? null,
@@ -75,6 +82,8 @@ export interface DemoCompletionDetail {
   result: unknown;
   /** Why it finished without extraction, e.g. 'no_extractable_pages'. */
   skippedReason?: string;
+  /** Which path saw the outcome first. Default 'worker'. */
+  source?: 'worker' | 'poll';
 }
 
 /** No-op for non-demo files. Never throws: alerting must not break the worker. */
@@ -92,7 +101,7 @@ export async function handleDemoFileCompleted(fileId: string, detail: DemoComple
       ipAddress: session.ip_address,
       event: 'session_completed',
       detail: {
-        source: 'worker',
+        source: detail.source ?? 'worker',
         quality,
         filled_fields: filledFields,
         records: records.length,
