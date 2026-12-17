@@ -25,8 +25,7 @@ import {
     findRecentLeadEmailByIp,
     recordDemoEvent,
     updateDemoSession,
-    markDemoSessionFailed,
-    markDemoSessionCompleted,
+    getDemoSessionById,
     claimDemoNotify,
     generateDemoToken,
     hashDemoToken,
@@ -35,6 +34,7 @@ import { PROCESSING_METHODS, DEFAULT_MODELS, getExtendAIConfig } from '../config
 import { extractPreviewClientMeta } from '../database/previewAnalytics.js';
 import { INVALID_EMAIL_ERROR, emailKind, isValidEmail, normalizeEmail } from '../utils/companyEmail.js';
 import { assessDemoResult } from '../services/demoResultQuality.ts';
+import { handleDemoFileCompleted, handleDemoFileFailure } from '../services/demoSessionOutcome.ts';
 import logger from '../utils/logger.js';
 
 const router = express.Router();
@@ -197,34 +197,16 @@ async function maybeNotifyProgress(session, file) {
     }
 
     if (status === 'completed' && !session.notified_completed_at) {
-        // Same atomic claim the worker uses when the file finishes, so the
-        // completion alert goes out exactly once whichever path gets here first.
-        const claimed = await markDemoSessionCompleted({ id: session.id });
-        if (claimed) {
-            updated = claimed;
-            void notifyDemoEvent(
-                `Extraction complete${session.lead_email ? ` · ${session.lead_email}` : ''}`,
-                formatDemoSessionEmail(updated, {
-                    status: 'completed',
-                    documentType: classification?.headline || session.document_type,
-                    note: session.lead_email ? `Lead: ${session.lead_email}` : 'No email yet',
-                })
-            );
-        }
+        // Shared with the worker: atomic claim + demo_events row + one alert,
+        // whichever path gets here first.
+        const won = await handleDemoFileCompleted(session.file_id, { result: file?.result, source: 'poll' });
+        if (won) updated = (await getDemoSessionById(session.id)) || updated;
     } else if (status === 'failed' && session.status !== 'failed') {
-        // Atomic: the worker marks sessions failed too (on terminal failure),
-        // and only whichever caller makes the transition sends the alert.
-        const transitioned = await markDemoSessionFailed({ id: session.id });
-        if (transitioned) {
-            updated = transitioned;
-            void notifyDemoEvent(
-                `Extraction failed · ${session.filename || 'file'}`,
-                formatDemoSessionEmail(transitioned, {
-                    status: 'failed',
-                    note: file?.processing_error || file?.extraction_error || 'failed',
-                })
-            );
-        }
+        const won = await handleDemoFileFailure(session.file_id, {
+            reason: file?.processing_error || file?.extraction_error || 'failed',
+            source: 'poll',
+        });
+        if (won) updated = (await getDemoSessionById(session.id)) || updated;
     } else if (status === 'processing' && session.status === 'queued') {
         updated = await updateDemoSession(session.id, { status: 'processing' }) || updated;
     }
@@ -265,6 +247,11 @@ router.post('/sessions', createLimiter, (req, res) => {
         const tempPath = req.file?.path;
         try {
             if (err) {
+                void recordDemoEvent({
+                    ipAddress: extractPreviewClientMeta(req).ip_address,
+                    event: 'upload_rejected',
+                    detail: { reason: err.message === 'PDF_ONLY' ? 'not_pdf' : (err.code || err.message || 'upload_error') },
+                });
                 if (err.code === 'LIMIT_FILE_SIZE' || err.message === 'File too large') {
                     return res.status(400).json({
                         success: false,
@@ -327,10 +314,20 @@ router.post('/sessions', createLimiter, (req, res) => {
             const pageCount = await getPdfPageCount(req.file.path);
             if (!pageCount || pageCount < 1) {
                 unlinkQuiet(tempPath);
+                void recordDemoEvent({
+                    ipAddress: meta.ip_address,
+                    event: 'upload_rejected',
+                    detail: { reason: 'unreadable_pdf', filename: req.file.originalname },
+                });
                 return res.status(400).json({ success: false, error: 'Could not read that PDF.' });
             }
             if (pageCount > DEMO_MAX_PAGES) {
                 unlinkQuiet(tempPath);
+                void recordDemoEvent({
+                    ipAddress: meta.ip_address,
+                    event: 'upload_rejected',
+                    detail: { reason: 'too_many_pages', pages: pageCount, filename: req.file.originalname },
+                });
                 return res.status(400).json({
                     success: false,
                     error: `This demo handles up to ${DEMO_MAX_PAGES} pages. This file has ${pageCount}. Email hello@coreextract.app for the full archive.`,
@@ -400,6 +397,12 @@ router.post('/sessions', createLimiter, (req, res) => {
                 userAgent: meta.user_agent,
                 leadEmail: access.leadEmail,
             });
+            void recordDemoEvent({
+                sessionId: session.id,
+                ipAddress: meta.ip_address,
+                event: 'session_created',
+                detail: { filename: req.file.originalname, pages: pageCount, has_email: Boolean(access.leadEmail) },
+            });
             if (rawEmail) {
                 void recordDemoEvent({
                     sessionId: session.id,
@@ -455,7 +458,20 @@ const CLIENT_EVENTS = new Set([
     'download_modal_opened',
     'download_modal_closed',
     'review_offer_shown',
+    // v2 funnel (2026-12-16): before this the log only ever saw gate views
+    // and failures, so it could not say where visitors left.
+    'drop_zone_viewed',
+    'volume_prompt_shown',
+    'result_viewed',
+    'batch_offer_shown',
+    'correction_opened',
+    'page_left',
 ]);
+
+/** One-click answer to "How many of these do you have?" */
+export const DEMO_VOLUMES = ['few', 'hundreds', 'thousands'];
+const VOLUME_LABEL = { few: 'a few', hundreds: 'hundreds', thousands: 'thousands' };
+const NOTE_MAX = 2000;
 
 /** Client-side funnel events (modal opened/closed, offers shown). Best effort. */
 router.post('/events', async (req, res) => {
@@ -474,6 +490,38 @@ router.post('/events', async (req, res) => {
     if (detail && JSON.stringify(detail).length > 2000) detail = { truncated: true };
     await recordDemoEvent({ sessionId, ipAddress: meta.ip_address, event, detail });
     res.json({ success: true });
+});
+
+router.post('/sessions/:id/volume', requireDemoSession, async (req, res) => {
+    try {
+        const volume = String(req.body?.volume || '');
+        if (!DEMO_VOLUMES.includes(volume)) {
+            return res.status(400).json({ success: false, error: 'Unknown volume' });
+        }
+        const before = req.demoSession;
+        const session = await updateDemoSession(before.id, { volume_estimate: volume }) || before;
+        const meta = extractPreviewClientMeta(req);
+        void recordDemoEvent({
+            sessionId: session.id,
+            ipAddress: meta.ip_address,
+            event: 'volume_answered',
+            detail: { volume, previous: before.volume_estimate || null },
+        });
+        // A visitor with a pile of these is the lead, email or not: tell the
+        // operator while they are still on the page. Once per session.
+        if (volume !== 'few' && !['hundreds', 'thousands'].includes(before.volume_estimate)) {
+            void notifyDemoEvent(
+                `Has ${VOLUME_LABEL[volume]} of these · ${session.filename || 'file'}${session.lead_email ? ` · ${session.lead_email}` : ''}`,
+                formatDemoSessionEmail(session, {
+                    note: `Answered "How many of these do you have?" with ${VOLUME_LABEL[volume]}. ${session.lead_email ? '' : 'No email yet; they will be offered the next 50 free.'}`.trim(),
+                })
+            );
+        }
+        res.json({ success: true, volume });
+    } catch (error) {
+        logger.error({ err: error.message }, 'demo volume failed');
+        res.status(500).json({ success: false, error: 'Could not save' });
+    }
 });
 
 router.get('/sessions/:id', requireDemoSession, async (req, res) => {
@@ -547,6 +595,9 @@ router.get('/sessions/:id', requireDemoSession, async (req, res) => {
             hasLeadEmail: Boolean(updated.lead_email),
             leadEmail: updated.lead_email || null,
             reviewRequested: Boolean(updated.review_requested_at),
+            volume: updated.volume_estimate || null,
+            batchRequested: Boolean(updated.batch_requested_at),
+            correctionRequested: Boolean(updated.correction_requested_at),
             quality,
             filledFields,
             downloaded: Boolean(updated.downloaded_at),
@@ -636,7 +687,7 @@ router.get('/sessions/:id/pages/:n/thumbnail.jpg', requireDemoSession, async (re
 router.post('/sessions/:id/lead', leadLimiter, requireDemoSession, async (req, res) => {
     try {
         const email = normalizeEmail(req.body?.email);
-        const intent = ['quote', 'review'].includes(req.body?.intent) ? req.body.intent : 'download';
+        const intent = ['quote', 'review', 'batch', 'correction'].includes(req.body?.intent) ? req.body.intent : 'download';
         if (!isValidEmail(email)) {
             return res.status(400).json({ success: false, code: 'EMAIL_INVALID', error: INVALID_EMAIL_ERROR });
         }
@@ -668,6 +719,52 @@ router.post('/sessions/:id/lead', leadLimiter, requireDemoSession, async (req, r
                 );
             }
             return res.json({ success: true, email, emailed: false, review: true });
+        }
+
+        if (intent === 'batch' || intent === 'correction') {
+            // Operator follow-up, like 'review': no automatic email to the
+            // visitor, so nothing here depends on Resend being up.
+            const note = intent === 'correction'
+                ? String(req.body?.note || '').trim().slice(0, NOTE_MAX)
+                : '';
+            if (intent === 'correction' && !note) {
+                return res.status(400).json({ success: false, code: 'NOTE_REQUIRED', error: 'Tell us what looks wrong.' });
+            }
+            const prev = req.demoSession;
+            const already = intent === 'batch' ? Boolean(prev.batch_requested_at) : prev.correction_note === note;
+            const session = await updateDemoSession(prev.id, {
+                lead_email: email,
+                lead_source: intent,
+                ...(intent === 'batch'
+                    ? { batch_requested_at: prev.batch_requested_at || new Date() }
+                    : { correction_requested_at: new Date(), correction_note: note }),
+            }) || prev;
+            void recordDemoEvent({
+                sessionId: session.id,
+                ipAddress: meta.ip_address,
+                event: 'lead_submitted',
+                detail: {
+                    intent,
+                    kind,
+                    volume: session.volume_estimate || null,
+                    ...(intent === 'correction' ? { note_chars: note.length } : {}),
+                },
+            });
+            if (!already) {
+                const volume = session.volume_estimate ? ` (${VOLUME_LABEL[session.volume_estimate] || session.volume_estimate})` : '';
+                void notifyDemoEvent(
+                    intent === 'batch'
+                        ? `Wants the next 50 free${volume} · ${email} · ${session.filename || 'file'}`
+                        : `Correction · ${email} · ${session.filename || 'file'}`,
+                    formatDemoSessionEmail(session, {
+                        leadEmail: email,
+                        note: intent === 'batch'
+                            ? `Accepted "we'll run your next 50 free". Has ${VOLUME_LABEL[session.volume_estimate] || 'an unknown number'} of these. Reach out to get the files.`
+                            : `Says this is wrong:\n${note}\n\nPromised: we send them the corrected file.`,
+                    })
+                );
+            }
+            return res.json({ success: true, email, emailed: false, [intent]: true });
         }
 
         const file = await getFileResult(req.demoSession.file_id);

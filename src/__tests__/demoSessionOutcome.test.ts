@@ -39,6 +39,15 @@ describe('worker-side demo completion', () => {
     expect(body).toContain('quality: ok');
   });
 
+  it('records which path won the claim, so a poll-side win still logs the outcome', async () => {
+    db.completed.mockResolvedValueOnce(SESSION);
+    await handleDemoFileCompleted('f1', { result: {}, source: 'poll' });
+    expect(db.event).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'session_completed',
+      detail: expect.objectContaining({ source: 'poll' }),
+    }));
+  });
+
   it('says so in the subject when the result is empty', async () => {
     db.completed.mockResolvedValueOnce(SESSION);
     await handleDemoFileCompleted('f1', { result: null, skippedReason: 'no_extractable_pages' });
@@ -64,6 +73,15 @@ describe('worker-side demo failure', () => {
     await handleDemoFileFailure('f1', { reason: '401 invalid x-api-key', attempts: 1, retryable: false, statusCode: 401 });
     expect(db.notify.mock.calls[0][0]).toBe('Extraction failed · log.pdf');
     expect(db.notify.mock.calls[0][1]).toContain('not retryable');
+  });
+
+  it('logs a poll-side failure with its source', async () => {
+    db.failed.mockResolvedValueOnce(SESSION);
+    await handleDemoFileFailure('f1', { reason: 'boom', source: 'poll' });
+    expect(db.event).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'session_failed',
+      detail: expect.objectContaining({ source: 'poll', reason: 'boom' }),
+    }));
   });
 
   it('sends nothing when the session was already failed', async () => {

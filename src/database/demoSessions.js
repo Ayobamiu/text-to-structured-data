@@ -77,6 +77,15 @@ export async function ensureDemoSessionsTable() {
             ADD COLUMN IF NOT EXISTS lead_source VARCHAR(20),
             ADD COLUMN IF NOT EXISTS review_requested_at TIMESTAMPTZ
     `);
+    // Lead capture v2 (2026-12-16): one-click volume answer while the file
+    // runs, "next 50 free" batch offer, and "tell us what's wrong" corrections.
+    await pool.query(`
+        ALTER TABLE demo_sessions
+            ADD COLUMN IF NOT EXISTS volume_estimate VARCHAR(16),
+            ADD COLUMN IF NOT EXISTS batch_requested_at TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS correction_requested_at TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS correction_note TEXT
+    `);
     await pool.query(EVENTS_DDL);
     schemaReady = true;
 }
@@ -219,6 +228,10 @@ export async function updateDemoSession(id, patch) {
         'lead_email',
         'lead_source',
         'review_requested_at',
+        'volume_estimate',
+        'batch_requested_at',
+        'correction_requested_at',
+        'correction_note',
         'download_token_hash',
         'download_token_expires_at',
         'downloaded_at',
